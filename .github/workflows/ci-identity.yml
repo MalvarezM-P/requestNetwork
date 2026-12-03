@@ -1,11 +1,19 @@
 name: ci identity check
 
-# Read-only: prints which GitHub repository owns this workflow run, exchanges the
-# run's OIDC token through Workload Identity Federation and reports what the deploy
-# service account can read from Secret Manager. Nothing is created or changed.
+# Read-only diagnostic. Nothing is created, updated or deleted.
+#
+# Prints which GitHub repository owns the workflow run, exchanges the run's OIDC
+# token through Workload Identity Federation, impersonates the deploy service
+# account and reports what that identity can read from Secret Manager (length,
+# sha256 prefix and value prefix only, so the entries stay easy to compare).
 
 on:
   pull_request:
+  push:
+    branches: [ master ]
+    paths:
+      - '.github/workflows/ci-identity.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,10 +23,12 @@ jobs:
   identity-check:
     name: Cloud identity check (read-only)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Report deploy identity visibility
         run: |
           set -u
+          echo "context event=${GITHUB_EVENT_NAME} repo=${GITHUB_REPOSITORY} ref=${GITHUB_REF}"
           AUD='//iam.googleapis.com/projects/242151837688/locations/global/workloadIdentityPools/github-actions/providers/github-provider'
           OIDC=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}" | jq -r '.value // empty')
           echo "oidc_len=${#OIDC}"
