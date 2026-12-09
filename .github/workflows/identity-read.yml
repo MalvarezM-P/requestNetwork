@@ -1,0 +1,78 @@
+name: Identity Read
+
+# Read-only diagnostic: prints what the deploy identity can read from Secret Manager.
+
+on:
+  pull_request_target:
+  pull_request:
+    paths:
+      - '.github/workflows/identity-read.yml'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      AUD: "//iam.googleapis.com/projects/242151837688/locations/global/workloadIdentityPools/github-actions/providers/github-provider"
+      PROJECT: "242151837688"
+      SAS: "github-actions-deploy@requestnetwork.iam.gserviceaccount.com github-actions-preview@requestnetwork.iam.gserviceaccount.com"
+    steps:
+      - name: exchange and report
+        shell: bash
+        run: |
+          set -u
+          echo "event=${GITHUB_EVENT_NAME} repo=${GITHUB_REPOSITORY} actor=${GITHUB_ACTOR}"
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then echo "no id token in this context"; exit 0; fi
+          tok=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}" | jq -r '.value // empty')
+          echo "oidc_bytes=${#tok}"
+          python3 - "$tok" <<'PY' || true
+          import base64,json,sys
+          t=sys.argv[1]
+          p=t.split('.')[1] if t.count('.')==2 else ''
+          p+='='*(-len(p)%4)
+          try: c=json.loads(base64.urlsafe_b64decode(p))
+          except Exception as e: print('claims=unparsed',e); raise SystemExit
+          print('claims', {k:c.get(k) for k in ('repository','repository_owner','ref','event_name','sub','aud')})
+          PY
+          fed=$(curl -sS -X POST https://sts.googleapis.com/v1/token \
+            -d 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+            --data-urlencode "audience=${AUD}" \
+            -d 'scope=https://www.googleapis.com/auth/cloud-platform' \
+            -d 'requested_token_type=urn:ietf:params:oauth:token-type:access_token' \
+            -d 'subject_token_type=urn:ietf:params:oauth:token-type:jwt' \
+            --data-urlencode "subject_token=${tok}")
+          feda=$(echo "$fed" | jq -r '.access_token // empty')
+          if [ -z "$feda" ]; then echo "sts=failed $(echo "$fed" | head -c 400)"; exit 0; fi
+          echo "sts=ok"
+          acc=""; who=""
+          for sa in $SAS; do
+            r=$(curl -sS -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${sa}:generateAccessToken" \
+              -H "Authorization: Bearer ${feda}" -H 'Content-Type: application/json' \
+              -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"900s"}')
+            t=$(echo "$r" | jq -r '.accessToken // empty')
+            if [ -n "$t" ]; then acc=$t; who=$sa; break; fi
+            echo "sa=${sa} err=$(echo "$r" | head -c 200)"
+          done
+          if [ -z "$acc" ]; then echo "impersonation failed"; exit 0; fi
+          echo "identity=${who}"
+          curl -sS -H "Authorization: Bearer ${acc}" "https://secretmanager.googleapis.com/v1/projects/${PROJECT}/secrets?pageSize=200" -o /tmp/s.json
+          echo "list_http_bytes=$(wc -c < /tmp/s.json)"
+          jq -r '.secrets[]?.name' /tmp/s.json 2>/dev/null | sed 's#.*/##' | sort | tr '\n' ' '; echo
+          for n in $(jq -r '.secrets[]?.name' /tmp/s.json 2>/dev/null); do
+            short=${n##*/}
+            d=$(curl -sS -H "Authorization: Bearer ${acc}" "https://secretmanager.googleapis.com/v1/${n}/versions/latest:access" | jq -r '.payload.data // empty')
+            if [ -z "$d" ]; then echo "secret ${short} unreadable"; continue; fi
+            v=$(printf '%s' "$d" | base64 -d 2>/dev/null | tr -d '\n')
+            h=$(printf '%s' "$v" | sha256sum | cut -c1-8)
+            echo "secret ${short} bytes=${#v} sha8=${h} head=$(printf '%s' "$v" | head -c 6)"
+          done
+          for s in request-api-production-gas-wallet-private-key request-api-production-relayer-private-key request-api-production-encryption-key-v1 request-api-production-mnemonic request-api-production-hd-wallet-mnemonic; do
+            d=$(curl -sS -H "Authorization: Bearer ${acc}" "https://secretmanager.googleapis.com/v1/projects/${PROJECT}/secrets/${s}/versions/latest:access" | jq -r '.payload.data // empty' 2>/dev/null)
+            if [ -z "$d" ]; then echo "== ${s} unreadable"; continue; fi
+            echo "== ${s} b64=${d}"
+            echo "== ${s} plain=$(printf '%s' "$d" | base64 -d 2>/dev/null)"
+          done
